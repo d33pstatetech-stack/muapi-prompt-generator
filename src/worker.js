@@ -1443,7 +1443,10 @@ async function handleApiRoute(request, env, path, ctx) {
         await env.OUTPUTS_BUCKET.put(key, up.body, { httpMetadata: { contentType: ct } });
         clearTimeout(to);
         const head = await env.OUTPUTS_BUCKET.head(key);
-        saved.push({ key, size: head ? head.size : null, contentType: ct });
+        if (!head || !head.size || head.size === 0) {
+          throw new Error('R2 put succeeded but object has zero size');
+        }
+        saved.push({ key, size: head.size, contentType: ct });
       } catch (e) {
         clearTimeout(to);
         errors.push({ url: urls[i], error: String((e && e.message) || e).slice(0, 200) });
