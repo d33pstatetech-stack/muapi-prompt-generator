@@ -151,6 +151,11 @@ function Console() {
   const [loadingSchema, setLoadingSchema] = useState(false);
   const [params, setParams] = useState<Record<string, unknown>>({});
   const [prompt, setPrompt] = usePersistentState("mp.prompt", "");
+  /* Content moderation is a provider-level switch, not a model param — keep it
+     outside `params` so it survives model changes and param resets. OFF (the
+     default) omits enable_safety_checker, which is the provider's own default
+     and allows NSFW content; ON sends enable_safety_checker=true. */
+  const [moderation, setModeration] = usePersistentState("mp.moderation", false);
   const [runs, setRuns] = usePersistentState<Run[]>("mp.runs", []);
   const [job, setJob] = useState<Job | null>(null);
   const [pinned, setPinned] = usePersistentState<string[]>("mp.pinned", []);
@@ -401,6 +406,10 @@ function Console() {
     abort.current = ac;
     const started = Date.now();
     const submitParams = buildSubmitParams(prompt, params);
+    // MuAPI's "Enable Safety Checker" is an undocumented per-call flag. It is
+    // off by default on the provider, so OFF here sends nothing; ON opts in.
+    if (moderation) (submitParams as any).enable_safety_checker = true;
+    else delete (submitParams as any).enable_safety_checker;
     // Ad-hoc LoRA (this run only, never saved): convert via insertFormat and
     // merge into the run input's loras value as {path, scale} objects.
     const adhocRaw = adhocLora.trim();
@@ -505,7 +514,7 @@ function Console() {
         toast("Generation failed", "error", (e as Error).message);
       }
     }
-  }, [model, prompt, params, adhocLora, schema, job?.status, mid, setRuns, toast]);
+  }, [model, prompt, params, moderation, adhocLora, schema, job?.status, mid, setRuns, toast]);
 
   const onEnhanced = useCallback((_text: string, historyId: number | null) => setEnhancementId(historyId), []);
 
@@ -609,6 +618,8 @@ function Console() {
       setPrompt={setPrompt}
       params={params}
       setParams={setParams}
+      moderation={moderation}
+      setModeration={setModeration}
       pinnedLoras={pinnedLoras}
       onOpenLoras={() => setLoraOpen(true)}
       onGenerate={generate}

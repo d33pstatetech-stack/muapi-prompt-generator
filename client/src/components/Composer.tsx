@@ -17,6 +17,8 @@ export default function Composer({
   setPrompt,
   params,
   setParams,
+  moderation,
+  setModeration,
   pinnedLoras,
   onOpenLoras,
   onGenerate,
@@ -34,6 +36,8 @@ export default function Composer({
   setPrompt: (s: string) => void;
   params: Record<string, unknown>;
   setParams: (fn: (p: Record<string, unknown>) => Record<string, unknown>) => void;
+  moderation: boolean;
+  setModeration: (v: boolean) => void;
   pinnedLoras: Lora[];
   onOpenLoras: () => void;
   onGenerate: () => void;
@@ -223,6 +227,24 @@ export default function Composer({
               ))}
             </div>
           )}
+
+          <div className="ml-auto flex items-center gap-1.5">
+            <span className="text-micro text-t3">Content moderation</span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={moderation}
+              aria-label="Content moderation"
+              onClick={() => setModeration(!moderation)}
+              className={`btn btn-sm gap-2 ${moderation ? "bg-accent/15 text-accent-soft ring-1 ring-accent/35" : "btn-ghost"}`}
+            >
+              <span className="tnum">{moderation ? "ON" : "OFF"}</span>
+              <span className={`relative h-4 w-7 rounded-full transition ${moderation ? "bg-accent" : "bg-s3"}`} aria-hidden="true">
+                <span className={`absolute top-0.5 size-3 rounded-full bg-white transition-all ${moderation ? "left-[0.9rem]" : "left-0.5"}`} />
+              </span>
+            </button>
+            <Tip text="Setting this to OFF allows NSFW content." label="About content moderation" />
+          </div>
         </div>
 
         {/* streaming enhancer output, inline — not a desktop-only sidebar */}
