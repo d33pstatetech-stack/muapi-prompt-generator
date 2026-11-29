@@ -168,16 +168,32 @@ export async function saveLlmConfig(config) {
   }).catch(() => {});
 }
 
-// Add-from-URL: resolve an HF/CivitAI model-card URL to LoRA file(s).
-export async function resolveLoraUrl(url) {
-  const res = await fetch(`${API}/api/lora/resolve`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ url }),
-  });
-  const data = await json(res);
-  if (!res.ok) throw new Error(errText(data.error, `Resolve failed (${res.status})`));
-  return data;
+// Add-from-URL: resolve an HF/CivitAI model-card URL (or direct .safetensors
+// file URL) to LoRA file(s). 60s client timeout so a dead CDN host fails
+// visibly instead of hanging the button.
+export async function resolveLoraUrl(url, opts = {}) {
+  const timeoutMs = opts.timeoutMs ?? 60000;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const onAbort = () => ctrl.abort();
+  opts.signal && opts.signal.addEventListener('abort', onAbort);
+  try {
+    const res = await fetch(`${API}/api/lora/resolve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url }),
+      signal: ctrl.signal,
+    });
+    const data = await json(res);
+    if (!res.ok) throw new Error(errText(data.error, `Resolve failed (${res.status})`));
+    return data;
+  } catch (e) {
+    if (e?.name === 'AbortError') throw new Error('Resolve timed out after 60s — the host may be unreachable or the CDN link expired');
+    throw e;
+  } finally {
+    clearTimeout(timer);
+    opts.signal && opts.signal.removeEventListener('abort', onAbort);
+  }
 }
 
 export async function fetchCustomLoras() {
@@ -241,10 +257,13 @@ export async function logVerdict({ app, model, question, probability, elapsed_ms
   return null;
 }
 
-// Streaming enhance — real protocol: POST {rawPrompt, modelId, params} →
+// Streaming enhance — real protocol: POST {rawPrompt, modelId, params, modality} →
 // SSE OpenAI-style chunks (choices[0].delta.content) + {history_id} event,
 // X-Provider-Used / X-Model-Used headers, JSON fallback {enhanced,…}.
-export async function streamEnhance({ rawPrompt, modelId, params, signal, onToken, onMeta }) {
+// `modality` ('image' | 'video' | null) is the client's own read of the selected
+// model; the Worker prefers it over its own derivation so a mis-classified
+// model row cannot hand an image target the video template.
+export async function streamEnhance({ rawPrompt, modelId, params, modality, signal, onToken, onMeta }) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 50000);
   const onAbort = () => ctrl.abort();
@@ -253,7 +272,7 @@ export async function streamEnhance({ rawPrompt, modelId, params, signal, onToke
     const res = await fetch(`${API}/api/enhance`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ rawPrompt, modelId, params }),
+      body: JSON.stringify({ rawPrompt, modelId, params, ...(modality ? { modality } : {}) }),
       signal: ctrl.signal,
     });
     clearTimeout(timer);
