@@ -13,6 +13,8 @@
  *   *                          → static assets, served by the [assets] binding
  */
 
+import { CATALOG_RETRY_SECONDS, claimCatalogRefresh, releaseCatalogRefresh, writeCatalogDelta } from './catalog-delta.mjs';
+
 const MUAPI_BASE = 'https://api.muapi.ai/api/v1';
 const OPENAPI_URL = 'https://api.muapi.ai/openapi.json';
 
@@ -1807,10 +1809,28 @@ function buildOpenAPILookup(paths) {
  */
 async function syncCatalog(env) {
   const { DB } = env;
-  const started = Date.now();
+  try {
+    if (!await claimCatalogRefresh(DB)) {
+      return jsonResponse({ error: 'Catalog refresh already running or completed within the last two hours.' }, 429,
+        { 'Retry-After': String(CATALOG_RETRY_SECONDS) });
+    }
+  } catch {
+    return jsonResponse({ error: 'Catalog refresh is unavailable because D1 could not record it. Existing models were kept.' }, 503);
+  }
+  let completed = false;
+  try {
+    const response = await refreshCatalog(DB);
+    completed = response.ok;
+    return response;
+  } finally {
+    if (!completed) await releaseCatalogRefresh(DB);
+  }
+}
 
-  // 1. Fetch live catalog + OpenAPI in parallel
-  const [catRes, specRes] = await Promise.all([fetch(MUAPI_BASE + '/models'), fetch(OPENAPI_URL)]);
+async function refreshCatalog(DB) {
+  const started = Date.now();
+  const signal = AbortSignal.timeout(30_000);
+  const [catRes, specRes] = await Promise.all([fetch(MUAPI_BASE + '/models', { signal }), fetch(OPENAPI_URL, { signal })]);
   if (!catRes.ok) return jsonResponse({ error: 'Failed to fetch catalog', status: catRes.status }, 502);
   if (!specRes.ok) return jsonResponse({ error: 'Failed to fetch OpenAPI spec', status: specRes.status }, 502);
 
@@ -1820,17 +1840,10 @@ async function syncCatalog(env) {
   const paths = spec.paths || {};
   const lookup = buildOpenAPILookup(paths);
 
-  // 2. Rebuild models + model_params atomically
-  const prevRow = await DB.prepare('SELECT COUNT(*) as c FROM models').first();
-  const previous = prevRow ? prevRow.c : 0;
-
-  await DB.prepare('DELETE FROM model_params').run();
-  await DB.prepare('DELETE FROM models').run();
-
-  const modelStmts = [];
-  const paramStmts = [];
-  let withParams = 0;
-
+  if (!Array.isArray(catalog?.models) || !catalog.models.length || !Object.keys(paths).length || Number(catalog.total) > catalog.models.length) {
+    return jsonResponse({ error: 'Upstream returned an incomplete catalog or schema; existing models were kept.' }, 502);
+  }
+  const rows = [];
   for (const catModel of catalog.models) {
     const name = catModel.name;
     const openAPIPath = lookup[name] || null;
@@ -1840,43 +1853,21 @@ async function syncCatalog(env) {
     const groupOf = catModel.group_of || inferGroupOf(category);
     const endpoint = openAPIPath || catModel.endpoint;
 
-    modelStmts.push(
-      DB.prepare(
-        'INSERT INTO models (id, name, description, category, family, group_of, cost, cost_currency, dynamic_pricing, endpoint, estimate_endpoint, playground_url, llms_txt_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-      ).bind(
-        name, name,
-        ((pathItem && pathItem.post && pathItem.post.description) || catModel.description || '').substring(0, 500),
+    if (!name || !endpoint) return jsonResponse({ error: 'Upstream model missing an ID or endpoint; existing models were kept.' }, 502);
+    const schema = pathItem ? extractSchema(pathItem, schemas) : null;
+    rows.push({
+      id: name,
+      values: [name, ((pathItem && pathItem.post && pathItem.post.description) || catModel.description || '').substring(0, 500),
         category, catModel.family || null, groupOf, catModel.cost || 0, catModel.cost_currency || 'USD',
         catModel.dynamic_pricing ? 1 : 0, endpoint, catModel.estimate_endpoint || null,
-        `https://muapi.ai/playground/${name}`, `https://muapi.ai/playground/${name}/llms.txt`
-      )
-    );
-
-    if (pathItem) {
-      const schemaResult = extractSchema(pathItem, schemas);
-      if (schemaResult && Object.keys(schemaResult.params).length > 0) {
-        paramStmts.push(
-          DB.prepare('INSERT INTO model_params (model_id, schema_json, defaults_json) VALUES (?, ?, ?)').bind(
-            name, JSON.stringify(schemaResult.params), JSON.stringify(schemaResult.defaults)
-          )
-        );
-        withParams++;
-      }
-    }
+        `https://muapi.ai/playground/${name}`, `https://muapi.ai/playground/${name}/llms.txt`],
+      schema: schema && Object.keys(schema.params).length ? schema : null,
+    });
   }
-
-  for (let i = 0; i < modelStmts.length; i += 50) await DB.batch(modelStmts.slice(i, i + 50));
-  for (let i = 0; i < paramStmts.length; i += 50) await DB.batch(paramStmts.slice(i, i + 50));
-
-  await DB.prepare("INSERT OR REPLACE INTO catalog_meta (key, value, updated_at) VALUES ('last_sync', datetime('now'), datetime('now'))").run();
-  await DB.prepare(`INSERT OR REPLACE INTO catalog_meta (key, value, updated_at) VALUES ('total_models', '${catalog.total}', datetime('now'))`).run();
 
   return jsonResponse({
     ok: true,
-    total: catalog.total,
-    with_params: withParams,
-    added: catalog.total - previous,
-    previous,
+    ...await writeCatalogDelta(DB, rows),
     synced_at: new Date().toISOString(),
     took_ms: Date.now() - started,
   });
